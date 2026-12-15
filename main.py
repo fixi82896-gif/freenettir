@@ -8,6 +8,7 @@ import random
 import base64
 import requests
 import hashlib
+from io import BytesIO
 import traceback
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
@@ -15,6 +16,7 @@ from collections import Counter
 from proxy_utils import (extract_proxy_links, normalize_proxy_link,
                          refresh_proxy_cache, plan_proxy_buttons)
 from proxy_health import verify_mtproto_pool, verified_buttons_for_post
+from post_format import build_post_plan, visible_length, CAPTION_BUDGET
 
 # ─── تنظیمات محیطی ───────────────────────────────────────────────
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -826,6 +828,110 @@ def get_random_logo():
 
 
 # ─── نقطه ورود اصلی ────────────────────────────────────────────────
+def _telegram_response_ok(response):
+    try:
+        return response is not None and response.status_code == 200 and bool(response.json().get("ok"))
+    except (ValueError, AttributeError):
+        return False
+
+
+def _telegram_response_error(response):
+    if response is None:
+        return "no response"
+    try:
+        return f"HTTP {response.status_code}: {str(response.json().get('description', ''))[:160]}"
+    except (ValueError, AttributeError):
+        return f"HTTP {response.status_code}: invalid JSON response"
+
+
+def send_formatted_post(channel, plan, logo, reply_markup, part_number):
+    """Send an image with proxy buttons; attach full configs as linked replies if needed.
+
+    Never post the same photo a second time when a follow-up fails.
+    """
+    base_url = f"https://api.telegram.org/bot{TOKEN}"
+    photo_exists = bool(logo and os.path.exists(logo))
+    try:
+        if photo_exists:
+            with open(logo, "rb") as photo_file:
+                anchor_response = send_telegram_with_retry(
+                    f"{base_url}/sendPhoto",
+                    data={
+                        "chat_id": channel,
+                        "caption": plan["anchor_text"],
+                        "parse_mode": "HTML",
+                        "reply_markup": json.dumps(reply_markup),
+                    },
+                    files={"photo": photo_file},
+                )
+        else:
+            anchor_response = send_telegram_with_retry(
+                f"{base_url}/sendMessage",
+                data={
+                    "chat_id": channel,
+                    "text": plan["anchor_text"],
+                    "parse_mode": "HTML",
+                    "reply_markup": json.dumps(reply_markup),
+                },
+            )
+    except Exception as exc:
+        print(f"❌ ارسال بخش {part_number} به کانال {channel} با خطا مواجه شد: {exc}")
+        return False
+
+    if not _telegram_response_ok(anchor_response):
+        print(f"❌ ارسال بخش {part_number} به کانال {channel} رد شد: {_telegram_response_error(anchor_response)}")
+        return False
+
+    if not plan["parts"]:
+        return True
+
+    anchor_id = anchor_response.json().get("result", {}).get("message_id")
+    if not anchor_id:
+        print(f"❌ پیام اصلی بخش {part_number} ارسال شد ولی شناسه پیام برای اتصال کانفیگ‌ها دریافت نشد.")
+        return False
+
+    for idx, part in enumerate(plan["parts"], 1):
+        params = {
+            "chat_id": channel,
+            "parse_mode": "HTML",
+            "reply_parameters": json.dumps({"message_id": anchor_id}),
+        }
+
+        def send_part(payload):
+            if part["kind"] == "document":
+                payload.update({"caption": part["caption"]})
+                with BytesIO(part["content"].encode("utf-8")) as doc:
+                    return send_telegram_with_retry(
+                        f"{base_url}/sendDocument",
+                        data=payload,
+                        files={"document": (part["filename"], doc)},
+                    )
+            payload["text"] = part["text"]
+            return send_telegram_with_retry(f"{base_url}/sendMessage", data=payload)
+
+        try:
+            result = send_part(dict(params))
+            if not _telegram_response_ok(result):
+                # Some channel settings reject replies: publish the complete
+                # text next to the photo instead of discarding it.
+                error = _telegram_response_error(result).lower()
+                if "reply" in error and result is not None and result.status_code == 400:
+                    print(f"⚠️ پیام متصل به عکس رد شد؛ ارسال مستقل کانفیگ‌های بخش {part_number}.")
+                    detached = dict(params)
+                    detached.pop("reply_parameters", None)
+                    result = send_part(detached)
+            if not _telegram_response_ok(result):
+                print(
+                    f"❌ ارسال متن تکمیلی {idx}/{len(plan['parts'])} بخش {part_number} "
+                    f"به کانال {channel} رد شد: {_telegram_response_error(result)}"
+                )
+                return False
+        except Exception as exc:
+            print(f"❌ خطای متن تکمیلی {idx} بخش {part_number} در کانال {channel}: {exc}")
+            return False
+    return True
+
+
 def main():
     if not TOKEN or not CHANNELS:
         raise ValueError("سکرت‌های TELEGRAM_BOT_TOKEN یا TELEGRAM_CHANNEL یافت نشدند!")
@@ -922,7 +1028,7 @@ def main():
         ]
         reply_markup = {"inline_keyboard": keyboard_buttons}
 
-        post_text = ""
+        post_records = []
         labels = ["اول", "دوم", "سوم"]
 
         for idx, item in enumerate(batch_c):
@@ -943,47 +1049,23 @@ def main():
                 final_cfg = f"{cfg}#{remark}"
 
             sent_all_configs.append(final_cfg)
-
-            ping_display = f" (⚡️ پینگ: <code>{ping}</code>)" if ping else ""
-            post_text += f"<b>📌 سرور {labels[idx]} :</b>{ping_display}\n\n<code>{final_cfg}</code>\n\n"
+            post_records.append({
+                "label": labels[idx],
+                "serial": history["last_serial"],
+                "config": final_cfg,
+                "ping": ping,
+            })
             sent_hashes_set.add(get_md5(cfg))
 
-        post_text += "<b>🌐 @freenettir  مخزن اصلی سرورها</b>\n\n🔹 #v2ray #vpn #proxy"
         logo = get_random_logo()
+        post_plan = build_post_plan(
+            post_records, has_photo=bool(logo and os.path.exists(logo)),
+        )
 
         delivered_to_any_channel = False
         for channel in CHANNELS:
-            try:
-                if logo and os.path.exists(logo):
-                    with open(logo, "rb") as photo_file:
-                        response = send_telegram_with_retry(
-                            f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                            data={
-                                "chat_id": channel,
-                                "caption": post_text,
-                                "parse_mode": "HTML",
-                                "reply_markup": json.dumps(reply_markup),
-                            },
-                            files={"photo": photo_file},
-                        )
-                else:
-                    response = send_telegram_with_retry(
-                        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                        data={
-                            "chat_id": channel,
-                            "text": post_text,
-                            "parse_mode": "HTML",
-                            "reply_markup": json.dumps(reply_markup),
-                        },
-                    )
-                if response is None or response.status_code != 200 or not response.json().get("ok"):
-                    status = response.status_code if response is not None else "no response"
-                    description = response.json().get("description", "") if response is not None else ""
-                    print(f"❌ ارسال پارت {b_idx + 1} به کانال {channel} تأیید نشد (HTTP {status}: {description[:160]})")
-                else:
-                    delivered_to_any_channel = True
-            except Exception as e:
-                print(f"❌ خطا در ارسال پارت {b_idx + 1} به کانال {channel}: {e}")
+            if send_formatted_post(channel, post_plan, logo, reply_markup, b_idx + 1):
+                delivered_to_any_channel = True
 
         if delivered_to_any_channel:
             for proxy in batch_p:
@@ -1029,7 +1111,7 @@ def main():
         f.write("\n\n".join(sent_all_configs))
 
     top_countries = country_counter.most_common(8)
-    compact_items = [f"{country_flags.get(c, '🌍')} {c} ({cnt})" for c, cnt in top_countries]
+    compact_items = [f"{country_flags.get(c, '🌍')} {html.escape(c)} ({cnt})" for c, cnt in top_countries]
     stats_lines = []
     for i in range(0, len(compact_items), 2):
         if i + 1 < len(compact_items):
@@ -1050,6 +1132,14 @@ def main():
         "🌐 <b>@freenettir | مرجع سرورهای رایگان</b>\n\n"
         "🔹 #v2ray #vpn #proxy"
     )
+
+    if visible_length(config_caption) > CAPTION_BUDGET:
+        # Keep the downloadable file even if its statistics unexpectedly grow.
+        config_caption = (
+            f"📦 <b>مجموعه {total_sent_count} سرور</b>\n"
+            "📥 فایل کامل کانفیگ‌ها برای واردکردن به برنامه\n"
+            "🌐 @freenettir"
+        )
 
     try:
         if os.path.exists(config_file_name):
