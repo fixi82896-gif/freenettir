@@ -15,7 +15,8 @@ from urllib.parse import quote
 from collections import Counter
 from proxy_utils import (extract_proxy_links, normalize_proxy_link,
                          refresh_proxy_cache, plan_proxy_buttons)
-from proxy_health import verify_mtproto_pool, verified_buttons_for_post
+from proxy_health import CHECK_LIMIT, verify_mtproto_pool, verified_buttons_for_post
+from proxy_sources import interleave_proxy_sources, source_check_report
 from post_format import build_post_plan, visible_length, CAPTION_BUDGET
 
 # ─── تنظیمات محیطی ───────────────────────────────────────────────
@@ -760,35 +761,41 @@ def collect_proxies(history, sent_proxies_set):
     all_proxy_sources = list(dict.fromkeys(history.get("custom_proxy_sources", [])))
     print(f"📋 منابع پروکسی ثبت‌شده در پنل: {len(all_proxy_sources)}")
 
-    observed_proxies = []
-    observed = set()
     max_collected = 180
     per_source_limit = max(10, min(35, max_collected // max(1, len(all_proxy_sources))))
+    source_groups = []
+    source_rows = []
 
     for src in all_proxy_sources:
+        row = {"source": src, "http_status": None, "extracted": 0}
+        source_rows.append(row)
         try:
             response = HTTP_SESSION.get(src, timeout=8)
+            row["http_status"] = response.status_code
             if response.status_code != 200:
                 record_source_status(src, False, history)
                 print(f"⚠️ منبع پروکسی {src}: HTTP {response.status_code}")
                 continue
             record_source_status(src, True, history)
-            candidates = extract_proxy_links(response.text)
-            accepted = 0
-            for proxy in candidates:
-                if proxy in observed:
-                    continue
-                observed_proxies.append(proxy)
-                observed.add(proxy)
-                accepted += 1
-                if accepted >= per_source_limit or len(observed_proxies) >= max_collected:
-                    break
-            print(f"🔗 منبع پروکسی {src}: {accepted} لینک معتبر ساختاری (نه لزوماً فعال)")
+            extracted = extract_proxy_links(response.text)
+            row["extracted"] = len(extracted)
+            source_groups.append((src, extracted[:per_source_limit]))
+            print(f"🔗 منبع پروکسی {src}: {len(extracted)} لینک استخراج‌شده؛ "
+                  f"{min(len(extracted), per_source_limit)} لینک در سهمیه منبع")
         except Exception as exc:
             record_source_status(src, False, history)
-            print(f"⚠️ خطا در خواندن منبع پروکسی {src}: {exc}")
-        if len(observed_proxies) >= max_collected:
-            break
+            print(f"⚠️ خطا در خواندن منبع پروکسی {src}: {type(exc).__name__}")
+
+    # Round-robin BEFORE applying the MTProto verification cap, so late-added
+    # admin sources receive equal opportunities rather than being starved.
+    start_offset = history.get("proxy_source_rotation_offset", 0)
+    observed_proxies, origins = interleave_proxy_sources(
+        source_groups, max_items=max_collected, start_offset=start_offset,
+    )
+    if all_proxy_sources:
+        history["proxy_source_rotation_offset"] = (start_offset + 1) % len(all_proxy_sources)
+    print(f"🔄 انتخاب متوازن از {len(source_groups)} منبع: {len(observed_proxies)} "
+          "پروکسی یکتای تازه، بدون تغییر فهرست منابع")
 
     # Recently observed links are kept for a bounded time to survive brief outages.
     # A previous send is NOT proof a link is dead; historical hashes are only for priority.
@@ -807,6 +814,32 @@ def collect_proxies(history, sent_proxies_set):
     # publishing pool. Public SOCKS5 endpoints remain sources but are excluded
     # until a SOCKS-to-Telegram connectivity verifier is implemented.
     verified_proxies = verify_mtproto_pool(candidates)
+    # This is GitHub-runner reachability, NOT proof of access in Iran.
+    checked = []
+    checked_seen = set()
+    for raw_proxy in candidates:
+        normalized = normalize_proxy_link(raw_proxy)
+        if normalized and normalized.startswith("https://t.me/proxy?") and normalized not in checked_seen:
+            checked.append(normalized)
+            checked_seen.add(normalized)
+            if len(checked) >= CHECK_LIMIT:
+                break
+    reports = source_check_report(source_rows, origins, checked, verified_proxies)
+    history["last_proxy_source_report"] = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "scope": "github_runner_only",
+        "target_network": "not_tested",
+        "sources": reports,
+    }
+    for record in reports:
+        print(
+            "📈 سلامت منبع | "
+            f"{record['source']} | HTTP={record['http_status']} | "
+            f"استخراج={record['extracted']} | واردشده={record['offered']} | "
+            f"تست‌شده از GitHub={record['checked_runner']} | "
+            f"تأیید GitHub={record['verified_runner']} | "
+            "اتصال از ایران=نامشخص"
+        )
     now_epoch = int(time.time())
     history["recent_proxy_pool"] = [
         {"url": link, "seen_at": now_epoch} for link in verified_proxies
