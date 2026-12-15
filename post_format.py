@@ -144,10 +144,12 @@ def pack_self_contained_posts(records, has_photo=True, max_per_post=3):
 
     for record in records:
         proposed = current + [record]
-        caption, named = make_caption(proposed)
-        if len(proposed) <= max_per_post and visible_length(caption) <= photo_limit:
-            current.append(record)
-            continue
+        # Never render an over-capacity group: its labels exist only up to 3.
+        if len(proposed) <= max_per_post:
+            caption, named = make_caption(proposed)
+            if visible_length(caption) <= photo_limit:
+                current.append(record)
+                continue
 
         flush()
         caption, named = make_caption([record])
