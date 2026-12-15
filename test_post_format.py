@@ -135,8 +135,8 @@ class TelegramPostDeliveryTests(unittest.TestCase):
         self.assertEqual(sum(call.args[0].endswith("/sendPhoto") for call in sender.call_args_list), 1)
 
     def test_no_logo_uses_text_anchor_with_keyboard(self):
-        plan = build_post_plan([row(1, 600), row(2, 600), row(3, 600)], has_photo=False)
-        with patch.object(main, "send_telegram_with_retry", side_effect=[response(), response()]) as sender:
+        plan = build_post_plan([row(1, 1500), row(2, 1500), row(3, 1500)], has_photo=False)
+        with patch.object(main, "send_telegram_with_retry", return_value=response()) as sender:
             ok = main.send_formatted_post("@fake", plan, None, self.keyboard, 1)
         self.assertTrue(ok)
         self.assertTrue(sender.call_args_list[0].args[0].endswith("/sendMessage"))
