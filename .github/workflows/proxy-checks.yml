@@ -13,6 +13,7 @@ on:
       - 'test_source_menu.py'
       - 'post_format.py'
       - 'test_post_format.py'
+      - 'test_dynamic_posts.py'
       - 'proxy_sources.py'
       - 'test_proxy_sources.py'
       - '.github/workflows/main.yml'
@@ -35,4 +36,4 @@ jobs:
       - name: Compile bot and proxy helper (no bot execution)
         run: python -m py_compile main.py proxy_utils.py proxy_health.py post_format.py proxy_sources.py
       - name: Test proxy extraction (no Telegram messages)
-        run: python -m unittest -v test_proxy_utils test_proxy_pipeline test_proxy_health test_admin_sources test_source_menu test_post_format test_proxy_sources
+        run: python -m unittest -v test_proxy_utils test_proxy_pipeline test_proxy_health test_admin_sources test_source_menu test_post_format test_proxy_sources test_dynamic_posts
