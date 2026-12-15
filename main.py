@@ -16,7 +16,7 @@ from collections import Counter
 from proxy_utils import (extract_proxy_links, normalize_proxy_link,
                          refresh_proxy_cache, plan_proxy_buttons)
 from proxy_health import CHECK_LIMIT, verify_mtproto_pool, verified_buttons_for_post
-from proxy_sources import interleave_proxy_sources, source_check_report
+from proxy_sources import interleave_proxy_sources, source_check_report, is_mtproto_url
 from post_format import build_post_plan, visible_length, CAPTION_BUDGET
 
 # ─── تنظیمات محیطی ───────────────────────────────────────────────
@@ -819,7 +819,7 @@ def collect_proxies(history, sent_proxies_set):
     checked_seen = set()
     for raw_proxy in candidates:
         normalized = normalize_proxy_link(raw_proxy)
-        if normalized and normalized.startswith("https://t.me/proxy?") and normalized not in checked_seen:
+        if is_mtproto_url(normalized) and normalized not in checked_seen:
             checked.append(normalized)
             checked_seen.add(normalized)
             if len(checked) >= CHECK_LIMIT:
