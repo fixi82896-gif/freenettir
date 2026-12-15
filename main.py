@@ -915,7 +915,7 @@ def send_formatted_post(channel, plan, logo, reply_markup, part_number):
                 # Some channel settings reject replies: publish the complete
                 # text next to the photo instead of discarding it.
                 error = _telegram_response_error(result).lower()
-                if "reply" in error and result is not None and result.status_code == 400:
+                if any(term in error for term in ("reply", "replied")) and result is not None and result.status_code == 400:
                     print(f"⚠️ پیام متصل به عکس رد شد؛ ارسال مستقل کانفیگ‌های بخش {part_number}.")
                     detached = dict(params)
                     detached.pop("reply_parameters", None)
