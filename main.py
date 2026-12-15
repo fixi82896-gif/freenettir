@@ -1024,6 +1024,15 @@ def main():
     )
 
     sent_all_configs = []
+    delivery_stats = {
+        "planned_posts": len(config_batches),
+        "attempted_posts": 0,
+        "confirmed_posts": 0,
+        "failed_posts": 0,
+        "attempted_channels": 0,
+        "confirmed_channels": 0,
+        "confirmed_documents": 0,
+    }
     country_flags = {}
     country_counter = Counter()
 
@@ -1096,15 +1105,20 @@ def main():
         )
 
         delivered_to_any_channel = False
+        delivery_stats["attempted_posts"] += 1
         for channel in CHANNELS:
+            delivery_stats["attempted_channels"] += 1
             if send_formatted_post(channel, post_plan, logo, reply_markup, b_idx + 1):
                 delivered_to_any_channel = True
+                delivery_stats["confirmed_channels"] += 1
 
         if delivered_to_any_channel:
+            delivery_stats["confirmed_posts"] += 1
             for proxy in batch_p:
                 sent_proxies_set.add(get_md5(proxy))
             print(f"✅ پارت {b_idx + 1} از {len(config_batches)} ارسال شد. (سریال: {history['last_serial']})")
         else:
+            delivery_stats["failed_posts"] += 1
             # Preserve unsuccessful proxy buttons for another cycle.
             for proxy in batch_p:
                 if proxy not in history["leftover_proxies"]:
@@ -1189,8 +1203,11 @@ def main():
                             },
                             files={"document": (config_file_name, doc_file)},
                         )
-                    if res and res.status_code == 200:
+                    if _telegram_response_ok(res):
+                        delivery_stats["confirmed_documents"] += 1
                         print(f"✅ فایل متنی به کانال {channel} ارسال شد.")
+                    else:
+                        print(f"❌ ارسال فایل متنی به کانال {channel} ناموفق بود: {_telegram_response_error(res)}")
                 except Exception as e:
                     print(f"⚠️ خطا در ارسال فایل به {channel}: {e}")
     finally:
@@ -1200,9 +1217,31 @@ def main():
     history["sent_hashes"] = list(sent_hashes_set)
     history["sent_ip_ports"] = list(sent_ip_ports_set)
     history["sent_proxies_hashes"] = list(sent_proxies_set)
+    delivery_stats["completed_utc"] = datetime.now(timezone.utc).isoformat()
+    delivery_stats["status"] = (
+        "complete" if delivery_stats["failed_posts"] == 0
+        and delivery_stats["confirmed_posts"] == delivery_stats["planned_posts"]
+        and delivery_stats["confirmed_documents"] == len(CHANNELS)
+        else "degraded"
+    )
+    delivery_stats["reachability_scope"] = "github_runner_only"
+    history["last_cycle_summary"] = delivery_stats
+    print(
+        "📋 گزارش واقعی انتشار: "
+        f"برنامه={delivery_stats['planned_posts']} | "
+        f"تلاش={delivery_stats['attempted_posts']} | "
+        f"پست تأییدشده={delivery_stats['confirmed_posts']} | "
+        f"پست ناموفق={delivery_stats['failed_posts']} | "
+        f"فایل تأییدشده={delivery_stats['confirmed_documents']}/{len(CHANNELS)} | "
+        f"وضعیت={delivery_stats['status']}"
+    )
+    if delivery_stats["status"] != "complete":
+        print("⚠️ وضعیت چرخه ناقص است؛ پایان موفق Python به معنی موفقیت همه ارسال‌ها نیست.")
+    # Keep one parseable summary for audit, without URLs, secrets or user data.
+    print("CYCLE_SUMMARY_JSON=" + json.dumps(delivery_stats, ensure_ascii=False))
     save_history(history)
 
-    print("\n✅ اجرای چرخه با موفقیت کامل شد.")
+    print("\n✅ اجرای پردازش چرخه پایان یافت؛ جزئیات موفقیت انتشار در گزارش بالاست.")
 
 
 if __name__ == "__main__":
