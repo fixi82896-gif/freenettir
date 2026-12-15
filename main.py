@@ -15,7 +15,8 @@ from urllib.parse import quote
 from collections import Counter
 from proxy_utils import (extract_proxy_links, normalize_proxy_link,
                          refresh_proxy_cache, plan_proxy_buttons)
-from proxy_health import verify_mtproto_pool, verified_buttons_for_post
+from proxy_health import CHECK_LIMIT, verify_mtproto_pool, verified_buttons_for_post
+from proxy_sources import interleave_proxy_sources, source_check_report, is_mtproto_url
 from post_format import build_post_plan, visible_length, CAPTION_BUDGET
 
 # ─── تنظیمات محیطی ───────────────────────────────────────────────
@@ -760,35 +761,41 @@ def collect_proxies(history, sent_proxies_set):
     all_proxy_sources = list(dict.fromkeys(history.get("custom_proxy_sources", [])))
     print(f"📋 منابع پروکسی ثبت‌شده در پنل: {len(all_proxy_sources)}")
 
-    observed_proxies = []
-    observed = set()
     max_collected = 180
     per_source_limit = max(10, min(35, max_collected // max(1, len(all_proxy_sources))))
+    source_groups = []
+    source_rows = []
 
     for src in all_proxy_sources:
+        row = {"source": src, "http_status": None, "extracted": 0}
+        source_rows.append(row)
         try:
             response = HTTP_SESSION.get(src, timeout=8)
+            row["http_status"] = response.status_code
             if response.status_code != 200:
                 record_source_status(src, False, history)
                 print(f"⚠️ منبع پروکسی {src}: HTTP {response.status_code}")
                 continue
             record_source_status(src, True, history)
-            candidates = extract_proxy_links(response.text)
-            accepted = 0
-            for proxy in candidates:
-                if proxy in observed:
-                    continue
-                observed_proxies.append(proxy)
-                observed.add(proxy)
-                accepted += 1
-                if accepted >= per_source_limit or len(observed_proxies) >= max_collected:
-                    break
-            print(f"🔗 منبع پروکسی {src}: {accepted} لینک معتبر ساختاری (نه لزوماً فعال)")
+            extracted = extract_proxy_links(response.text)
+            row["extracted"] = len(extracted)
+            source_groups.append((src, extracted[:per_source_limit]))
+            print(f"🔗 منبع پروکسی {src}: {len(extracted)} لینک استخراج‌شده؛ "
+                  f"{min(len(extracted), per_source_limit)} لینک در سهمیه منبع")
         except Exception as exc:
             record_source_status(src, False, history)
-            print(f"⚠️ خطا در خواندن منبع پروکسی {src}: {exc}")
-        if len(observed_proxies) >= max_collected:
-            break
+            print(f"⚠️ خطا در خواندن منبع پروکسی {src}: {type(exc).__name__}")
+
+    # Round-robin BEFORE applying the MTProto verification cap, so late-added
+    # admin sources receive equal opportunities rather than being starved.
+    start_offset = history.get("proxy_source_rotation_offset", 0)
+    observed_proxies, origins = interleave_proxy_sources(
+        source_groups, max_items=max_collected, start_offset=start_offset,
+    )
+    if all_proxy_sources:
+        history["proxy_source_rotation_offset"] = (start_offset + 1) % len(all_proxy_sources)
+    print(f"🔄 انتخاب متوازن از {len(source_groups)} منبع: {len(observed_proxies)} "
+          "پروکسی یکتای تازه، بدون تغییر فهرست منابع")
 
     # Recently observed links are kept for a bounded time to survive brief outages.
     # A previous send is NOT proof a link is dead; historical hashes are only for priority.
@@ -807,6 +814,32 @@ def collect_proxies(history, sent_proxies_set):
     # publishing pool. Public SOCKS5 endpoints remain sources but are excluded
     # until a SOCKS-to-Telegram connectivity verifier is implemented.
     verified_proxies = verify_mtproto_pool(candidates)
+    # This is GitHub-runner reachability, NOT proof of access in Iran.
+    checked = []
+    checked_seen = set()
+    for raw_proxy in candidates:
+        normalized = normalize_proxy_link(raw_proxy)
+        if is_mtproto_url(normalized) and normalized not in checked_seen:
+            checked.append(normalized)
+            checked_seen.add(normalized)
+            if len(checked) >= CHECK_LIMIT:
+                break
+    reports = source_check_report(source_rows, origins, checked, verified_proxies)
+    history["last_proxy_source_report"] = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "scope": "github_runner_only",
+        "target_network": "not_tested",
+        "sources": reports,
+    }
+    for record in reports:
+        print(
+            "📈 سلامت منبع | "
+            f"{record['source']} | HTTP={record['http_status']} | "
+            f"استخراج={record['extracted']} | واردشده={record['offered']} | "
+            f"تست‌شده از GitHub={record['checked_runner']} | "
+            f"تأیید GitHub={record['verified_runner']} | "
+            "اتصال از ایران=نامشخص"
+        )
     now_epoch = int(time.time())
     history["recent_proxy_pool"] = [
         {"url": link, "seen_at": now_epoch} for link in verified_proxies
@@ -991,6 +1024,15 @@ def main():
     )
 
     sent_all_configs = []
+    delivery_stats = {
+        "planned_posts": len(config_batches),
+        "attempted_posts": 0,
+        "confirmed_posts": 0,
+        "failed_posts": 0,
+        "attempted_channels": 0,
+        "confirmed_channels": 0,
+        "confirmed_documents": 0,
+    }
     country_flags = {}
     country_counter = Counter()
 
@@ -1063,15 +1105,20 @@ def main():
         )
 
         delivered_to_any_channel = False
+        delivery_stats["attempted_posts"] += 1
         for channel in CHANNELS:
+            delivery_stats["attempted_channels"] += 1
             if send_formatted_post(channel, post_plan, logo, reply_markup, b_idx + 1):
                 delivered_to_any_channel = True
+                delivery_stats["confirmed_channels"] += 1
 
         if delivered_to_any_channel:
+            delivery_stats["confirmed_posts"] += 1
             for proxy in batch_p:
                 sent_proxies_set.add(get_md5(proxy))
             print(f"✅ پارت {b_idx + 1} از {len(config_batches)} ارسال شد. (سریال: {history['last_serial']})")
         else:
+            delivery_stats["failed_posts"] += 1
             # Preserve unsuccessful proxy buttons for another cycle.
             for proxy in batch_p:
                 if proxy not in history["leftover_proxies"]:
@@ -1156,8 +1203,11 @@ def main():
                             },
                             files={"document": (config_file_name, doc_file)},
                         )
-                    if res and res.status_code == 200:
+                    if _telegram_response_ok(res):
+                        delivery_stats["confirmed_documents"] += 1
                         print(f"✅ فایل متنی به کانال {channel} ارسال شد.")
+                    else:
+                        print(f"❌ ارسال فایل متنی به کانال {channel} ناموفق بود: {_telegram_response_error(res)}")
                 except Exception as e:
                     print(f"⚠️ خطا در ارسال فایل به {channel}: {e}")
     finally:
@@ -1167,9 +1217,31 @@ def main():
     history["sent_hashes"] = list(sent_hashes_set)
     history["sent_ip_ports"] = list(sent_ip_ports_set)
     history["sent_proxies_hashes"] = list(sent_proxies_set)
+    delivery_stats["completed_utc"] = datetime.now(timezone.utc).isoformat()
+    delivery_stats["status"] = (
+        "complete" if delivery_stats["failed_posts"] == 0
+        and delivery_stats["confirmed_posts"] == delivery_stats["planned_posts"]
+        and delivery_stats["confirmed_documents"] == len(CHANNELS)
+        else "degraded"
+    )
+    delivery_stats["reachability_scope"] = "github_runner_only"
+    history["last_cycle_summary"] = delivery_stats
+    print(
+        "📋 گزارش واقعی انتشار: "
+        f"برنامه={delivery_stats['planned_posts']} | "
+        f"تلاش={delivery_stats['attempted_posts']} | "
+        f"پست تأییدشده={delivery_stats['confirmed_posts']} | "
+        f"پست ناموفق={delivery_stats['failed_posts']} | "
+        f"فایل تأییدشده={delivery_stats['confirmed_documents']}/{len(CHANNELS)} | "
+        f"وضعیت={delivery_stats['status']}"
+    )
+    if delivery_stats["status"] != "complete":
+        print("⚠️ وضعیت چرخه ناقص است؛ پایان موفق Python به معنی موفقیت همه ارسال‌ها نیست.")
+    # Keep one parseable summary for audit, without URLs, secrets or user data.
+    print("CYCLE_SUMMARY_JSON=" + json.dumps(delivery_stats, ensure_ascii=False))
     save_history(history)
 
-    print("\n✅ اجرای چرخه با موفقیت کامل شد.")
+    print("\n✅ اجرای پردازش چرخه پایان یافت؛ جزئیات موفقیت انتشار در گزارش بالاست.")
 
 
 if __name__ == "__main__":
