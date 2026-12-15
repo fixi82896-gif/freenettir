@@ -107,3 +107,83 @@ def build_post_plan(records, has_photo=True):
         for part in parts
     )
     return {"anchor_text": header, "parts": parts, "compact": True}
+
+
+def pack_self_contained_posts(records, has_photo=True, max_per_post=3):
+    """Make independent posts with 1–3 intact configs instead of caption+replies.
+
+    When a single config cannot fit a photo caption, send it as a separate
+    text post (or TXT document when even a message cannot hold it), always
+    retaining the post's proxy/ad buttons. Do not truncate links.
+    """
+    if not 1 <= max_per_post <= 3:
+        raise ValueError("Maximum server count per post must be from 1 to 3")
+
+    labels = ("اول", "دوم", "سوم")
+    photo_limit = CAPTION_BUDGET if has_photo else MESSAGE_BUDGET
+    posts = []
+    current = []
+
+    def make_caption(items):
+        named = [dict(record, label=labels[index]) for index, record in enumerate(items)]
+        caption = "\n\n".join(render_server(record) for record in named)
+        caption += "\n\n" + FOOTER
+        return caption, named
+
+    def flush():
+        if current:
+            caption, named = make_caption(current)
+            posts.append({
+                "kind": "photo" if has_photo else "message",
+                "anchor_text": caption,
+                "records": named,
+                "parts": [],
+                "compact": False,
+            })
+            current.clear()
+
+    for record in records:
+        proposed = current + [record]
+        # Never render an over-capacity group: its labels exist only up to 3.
+        if len(proposed) <= max_per_post:
+            caption, named = make_caption(proposed)
+            if visible_length(caption) <= photo_limit:
+                current.append(record)
+                continue
+
+        flush()
+        caption, named = make_caption([record])
+        if visible_length(caption) <= photo_limit:
+            current.append(record)
+        elif has_photo and visible_length(caption) <= MESSAGE_BUDGET:
+            posts.append({
+                "kind": "message",
+                "anchor_text": caption,
+                "records": named,
+                "parts": [],
+                "compact": False,
+            })
+        else:
+            # A single unusually long config must remain copyable in full.
+            label = html.escape(str(named[0]["label"]), quote=False)
+            caption = (
+                f"📌 <b>سرور {label}</b> — شماره {int(record['serial'])}\n"
+                "📥 کانفیگ کامل در فایل متنی\n🌐 @freenettir"
+            )
+            posts.append({
+                "kind": "document",
+                "anchor_text": caption,
+                "records": named,
+                "filename": f"freenettir-{int(record['serial'])}.txt",
+                "content": str(record["config"]),
+                "parts": [],
+                "compact": False,
+            })
+
+    flush()
+    for post in posts:
+        limit = (CAPTION_BUDGET if post["kind"] in ("photo", "document")
+                 else MESSAGE_BUDGET)
+        assert visible_length(post["anchor_text"]) <= limit
+        assert 1 <= len(post["records"]) <= max_per_post
+    return posts

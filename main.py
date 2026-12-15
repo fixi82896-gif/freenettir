@@ -17,7 +17,7 @@ from proxy_utils import (extract_proxy_links, normalize_proxy_link,
                          refresh_proxy_cache, plan_proxy_buttons)
 from proxy_health import CHECK_LIMIT, verify_mtproto_pool, verified_buttons_for_post
 from proxy_sources import interleave_proxy_sources, source_check_report, is_mtproto_url
-from post_format import build_post_plan, visible_length, CAPTION_BUDGET
+from post_format import build_post_plan, pack_self_contained_posts, visible_length, CAPTION_BUDGET
 
 # ─── تنظیمات محیطی ───────────────────────────────────────────────
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -965,6 +965,43 @@ def send_formatted_post(channel, plan, logo, reply_markup, part_number):
     return True
 
 
+def send_independent_post(channel, plan, logo, reply_markup, part_number):
+    """Send exactly one self-contained Telegram post, with no follow-up replies."""
+    base_url = f"https://api.telegram.org/bot{TOKEN}"
+    payload = {
+        "chat_id": channel,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps(reply_markup),
+    }
+    try:
+        if plan["kind"] == "document":
+            payload["caption"] = plan["anchor_text"]
+            with BytesIO(plan["content"].encode("utf-8")) as doc:
+                response = send_telegram_with_retry(
+                    f"{base_url}/sendDocument",
+                    data=payload,
+                    files={"document": (plan["filename"], doc)},
+                )
+        elif plan["kind"] == "photo" and logo and os.path.exists(logo):
+            payload["caption"] = plan["anchor_text"]
+            with open(logo, "rb") as photo_file:
+                response = send_telegram_with_retry(
+                    f"{base_url}/sendPhoto", data=payload, files={"photo": photo_file},
+                )
+        else:
+            # Missing photo: standalone text remains safely within media budget.
+            payload["text"] = plan["anchor_text"]
+            response = send_telegram_with_retry(f"{base_url}/sendMessage", data=payload)
+    except Exception as exc:
+        print(f"❌ ارسال پست مستقل {part_number} به کانال {channel}: {type(exc).__name__}: {exc}")
+        return False
+
+    if not _telegram_response_ok(response):
+        print(f"❌ پست مستقل {part_number} در کانال {channel} تأیید نشد: {_telegram_response_error(response)}")
+        return False
+    return True
+
+
 def main():
     if not TOKEN or not CHANNELS:
         raise ValueError("سکرت‌های TELEGRAM_BOT_TOKEN یا TELEGRAM_CHANNEL یافت نشدند!")
@@ -1008,7 +1045,49 @@ def main():
     cycle_configs = valid_configs[:100]
     history["leftover_configs"] = valid_configs[100:]
 
-    config_batches = [cycle_configs[i : i + 3] for i in range(0, len(cycle_configs), 3)]
+    # Generate the actual final URLs (including metadata) BEFORE packing.
+    # This is required because the remark can make a previously short URL
+    # exceed Telegram's photo-caption limit.
+    prepared_records = []
+    sent_all_configs = []
+    country_flags = {}
+    country_counter = Counter()
+    for original_item in cycle_configs:
+        cfg, ping = original_item if isinstance(original_item, (tuple, list)) else (original_item, None)
+        history["last_serial"] += 1
+        serial = history["last_serial"]
+        serial_str = f"[{serial:06d}]"
+        country, flag = get_country_info(cfg)
+        country_flags[country] = flag
+        country_counter[country] += 1
+        ping_str = f" | ⚡️ {ping}" if ping else ""
+        remark = f"{serial_str} - {flag} {country}{ping_str} | @freenettir"
+        final_cfg = (
+            update_vmess_remark(cfg, remark) if cfg.startswith("vmess://")
+            else f"{cfg}#{remark}"
+        )
+        prepared_records.append({
+            "serial": serial,
+            "label": "اول",
+            "config": final_cfg,
+            "ping": ping,
+            "original_item": original_item,
+            "original_config": cfg,
+        })
+        sent_all_configs.append(final_cfg)
+
+    available_logo = get_random_logo()
+    config_batches = pack_self_contained_posts(
+        prepared_records,
+        has_photo=bool(available_logo and os.path.exists(available_logo)),
+        max_per_post=3,
+    )
+    print(
+        f"📦 بسته‌بندی هوشمند: {len(prepared_records)} کانفیگ در "
+        f"{len(config_batches)} پست مستقل؛ "
+        f"تعداد سرور هر پست: "
+        f"{[len(post['records']) for post in config_batches]}"
+    )
     proxy_batches, next_offset = plan_proxy_buttons(
         valid_proxies, len(config_batches), history.get("proxy_rotation_offset", 0)
     )
@@ -1023,7 +1102,6 @@ def main():
         f" {len(config_batches)} پست؛ تخصیص تکراری بین پست‌ها: {max(0, reused_button_count)}"
     )
 
-    sent_all_configs = []
     delivery_stats = {
         "planned_posts": len(config_batches),
         "attempted_posts": 0,
@@ -1033,14 +1111,11 @@ def main():
         "confirmed_channels": 0,
         "confirmed_documents": 0,
     }
-    country_flags = {}
-    country_counter = Counter()
 
     delay_between_posts = int(3600 / len(config_batches)) if len(config_batches) > 1 else 105
+    print(f"\n🚀 شروع ارسال تدریجی {len(config_batches)} پست مستقل (فاصله: {delay_between_posts} ثانیه)...")
 
-    print(f"\n🚀 شروع ارسال تدریجی {len(config_batches)} پارت (فاصله: {delay_between_posts} ثانیه)...")
-
-    for b_idx, batch_c in enumerate(config_batches):
+    for b_idx, post_plan in enumerate(config_batches):
         loop_start_time = time.time()
 
         planned_proxies = list(proxy_batches[b_idx]) if b_idx < len(proxy_batches) else []
@@ -1051,8 +1126,13 @@ def main():
         if not batch_p:
             print("🚨 توقف امن: هیچ پروکسی با اتصال واقعی تلگرام برای این پست تأیید نشد.")
             # Save the unposted configurations, preserving serials and sent history.
+            unsent = [
+                record["original_item"]
+                for batch in config_batches[b_idx:]
+                for record in batch["records"]
+            ]
             history["leftover_configs"] = (
-                cycle_configs[b_idx * 3:] + history.get("leftover_configs", [])
+                unsent + history.get("leftover_configs", [])
             )[:300]
             history["sent_hashes"] = list(sent_hashes_set)
             history["sent_ip_ports"] = list(sent_ip_ports_set)
@@ -1070,55 +1150,31 @@ def main():
         ]
         reply_markup = {"inline_keyboard": keyboard_buttons}
 
-        post_records = []
-        labels = ["اول", "دوم", "سوم"]
-
-        for idx, item in enumerate(batch_c):
-            cfg, ping = item if isinstance(item, (tuple, list)) else (item, None)
-
-            history["last_serial"] += 1
-            serial_str = f"[{history['last_serial']:06d}]"
-            country, flag = get_country_info(cfg)
-            country_flags[country] = flag
-            country_counter[country] += 1
-
-            ping_str = f" | ⚡️ {ping}" if ping else ""
-            remark = f"{serial_str} - {flag} {country}{ping_str} | @freenettir"
-
-            if cfg.startswith("vmess://"):
-                final_cfg = update_vmess_remark(cfg, remark)
-            else:
-                final_cfg = f"{cfg}#{remark}"
-
-            sent_all_configs.append(final_cfg)
-            post_records.append({
-                "label": labels[idx],
-                "serial": history["last_serial"],
-                "config": final_cfg,
-                "ping": ping,
-            })
-            sent_hashes_set.add(get_md5(cfg))
-
-        logo = get_random_logo()
-        post_plan = build_post_plan(
-            post_records, has_photo=bool(logo and os.path.exists(logo)),
-        )
-
+        logo = get_random_logo() if post_plan["kind"] == "photo" else None
         delivered_to_any_channel = False
         delivery_stats["attempted_posts"] += 1
         for channel in CHANNELS:
             delivery_stats["attempted_channels"] += 1
-            if send_formatted_post(channel, post_plan, logo, reply_markup, b_idx + 1):
+            if send_independent_post(channel, post_plan, logo, reply_markup, b_idx + 1):
                 delivered_to_any_channel = True
                 delivery_stats["confirmed_channels"] += 1
 
         if delivered_to_any_channel:
             delivery_stats["confirmed_posts"] += 1
+            # Only actually published URLs should be considered delivered.
+            for record in post_plan["records"]:
+                sent_hashes_set.add(get_md5(record["original_config"]))
             for proxy in batch_p:
                 sent_proxies_set.add(get_md5(proxy))
             print(f"✅ پارت {b_idx + 1} از {len(config_batches)} ارسال شد. (سریال: {history['last_serial']})")
         else:
             delivery_stats["failed_posts"] += 1
+            # Return the entire rejected post's original configs for a retry.
+            # Do not mark the configs as sent, and never crop URLs.
+            history["leftover_configs"] = (
+                [record["original_item"] for record in post_plan["records"]]
+                + history.get("leftover_configs", [])
+            )[:300]
             # Preserve unsuccessful proxy buttons for another cycle.
             for proxy in batch_p:
                 if proxy not in history["leftover_proxies"]:
