@@ -11,7 +11,7 @@ from post_format import build_post_plan, visible_length, CAPTION_BUDGET, MESSAGE
 
 
 def row(serial, size=48, kind="vless", extra="", ping=None):
-    value = f"{kind}://example.net:443?security=tls&tag=<edge>&id=" + ("a" * size) + extra
+    value = f"{kind}://example.net:443?security=tls&tag=<edge>&serial={serial}&id=" + ("a" * size) + extra
     return {"serial": serial, "label": "اول", "config": value, "ping": ping}
 
 
