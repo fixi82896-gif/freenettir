@@ -6,7 +6,8 @@ on:
 # 🔒 حذف کامل اجراهای تکراری و موازی
 concurrency:
   group: config-bot-execution
-  cancel-in-progress: true
+  # Complete existing runs rather than canceling on self-dispatch.
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -26,6 +27,7 @@ jobs:
           python -m pip install requests "mtproxy-checker @ git+https://github.com/alimghmi/mtproxychecker.git@80224c93c47242575107c83eb603d675e49226e8"
 
       - name: Run Main Script
+        id: bot
         run: python main.py
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -36,6 +38,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
 
+      - name: Workflow outcome and reachability scope
+        if: always()
+        run: |
+          echo "## Freenettir cycle status" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Python bot step: ${{ steps.bot.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- GitHub runner MTProto success does not prove connectivity from Iran or a subscriber ISP." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Detailed per-source and delivery counts are in the Run Main Script log." >> "$GITHUB_STEP_SUMMARY"
       # 😴 استراحت ۳۰ دقیقه‌ای پس از پایان ۶۰ دقیقه ارسال پست‌ها
       - name: Wait 30 Minutes
         run: sleep 1800
@@ -44,7 +53,7 @@ jobs:
       - name: Trigger Next Cycle
         if: success()
         run: |
-          curl -X POST \
+          curl --fail-with-body --silent --show-error -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/dispatches \
