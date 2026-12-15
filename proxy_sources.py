@@ -8,6 +8,11 @@ from collections import deque
 from proxy_utils import normalize_proxy_link
 
 
+def is_mtproto_url(value):
+    """Identify normalized MTProto links, as opposed to SOCKS links."""
+    return isinstance(value, str) and value.startswith("https://t.me/proxy?")
+
+
 def interleave_proxy_sources(source_groups, max_items=180, start_offset=0):
     """Sample each source in rounds, deduplicate and preserve URL provenance.
 
@@ -28,7 +33,7 @@ def interleave_proxy_sources(source_groups, max_items=180, start_offset=0):
         for source, queue in groups:
             while queue:
                 normalized = normalize_proxy_link(queue.popleft())
-                if normalized and normalized.startswith("https://t.me/proxy?") and normalized not in seen:
+                if normalized and is_mtproto_url(normalized) and normalized not in seen:
                     seen.add(normalized)
                     ordered.append(normalized)
                     origins[normalized] = source
